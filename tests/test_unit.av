@@ -1,0 +1,456 @@
+import smtp {
+  Config,
+  ConfigError,
+  Email,
+  Session,
+  SmtpError,
+  TlsMode,
+  Transport,
+  TransportError,
+  default_port,
+  header_bare_address,
+  header_domain,
+  header_write_address,
+  header_write_addresses,
+  header_write_text,
+  message_write,
+  parse_tls_mode,
+  qp_write,
+  rfc5322_date,
+  session_check_email
+}
+import std.base64
+import std.process
+import std.testing
+
+fn qp_str(s: String): String {
+  b = Buf.new(64)
+  qp_write(b, s)
+  b.to_s()
+}
+
+fn hdr_text(name: String, val: String): String {
+  b = Buf.new(64)
+  header_write_text(b, name, val)
+  b.to_s()
+}
+
+fn hdr_addr(name: String, val: String): String {
+  b = Buf.new(64)
+  header_write_address(b, name, val)
+  b.to_s()
+}
+
+fn hdr_addrs(name: String, vals: Array(String)): String {
+  b = Buf.new(64)
+  header_write_addresses(b, name, vals)
+  b.to_s()
+}
+
+class MockWire {
+  pub replies: Array(String?)
+  pub idx: Int
+  pub writes: Array(String)
+  pub tls_upgrades: Int
+  pub closed: Bool
+  pub fail_write_at: Int
+  pub fail_starttls: Bool
+  pub fail_read_at: Int
+
+  pub fn initialize(self.replies) {
+    self.idx = 0
+    self.writes = []
+    self.tls_upgrades = 0
+    self.closed = false
+    self.fail_write_at = -1
+    self.fail_starttls = false
+    self.fail_read_at = -1
+  }
+
+  pub fn to_transport: Transport {
+    Transport.new(
+      (max_len: Int) {
+        _ = max_len
+        if self.fail_read_at == self.idx {
+          self.idx += 1
+          return TransportError { msg: "read fail" }
+        }
+        if self.idx >= self.replies.size {
+          return nil
+        }
+        v = self.replies[self.idx]
+        self.idx += 1
+        v
+      },
+      (data: Bytes) {
+        if self.fail_write_at == self.writes.size {
+          return TransportError { msg: "write fail" }
+        }
+        self.writes.push(data.to_s())
+        nil
+      },
+      () {
+        if self.fail_starttls {
+          return TransportError { msg: "tls fail" }
+        }
+        self.tls_upgrades += 1
+        nil
+      },
+      () {
+        self.closed = true
+      }
+    )
+  }
+}
+
+fn sample_email: Email {
+  e = Email.build("Sender <from@example.com>", "to@example.com", "Hello", "Body text") else _ { panic("sample_email") }
+  e
+}
+
+fn main: Int {
+  t = testing.Test.new()
+
+  t.test("quoted_printable: ASCII, CRLF/LF/CR, leading dot, trailing space/tab, soft wrap, UTF-8", () {
+    t.check_eq(qp_str(""), "", "empty")
+    t.check_eq(qp_str("hello world"), "hello world\r\n", "simple ascii")
+    t.check_eq(qp_str("!~"), "!~\r\n", "ASCII 33 and 126 boundary literals")
+    t.check_eq(qp_str("a=b"), "a=3Db\r\n", "equals encoded")
+    t.check_eq(qp_str("a\nb\r\nc\rd"), "a\r\nb\r\nc\r\nd\r\n", "CRLF/LF/CR normalized")
+    t.check_eq(qp_str(".dot\n..two"), "=2Edot\r\n=2E.two\r\n", "leading dot encoded as =2E")
+    t.check_eq(qp_str("trail \n\t\nend "), "trail=20\r\n=09\r\nend=20\r\n", "trailing space and tab encoded")
+    t.check_eq(qp_str("a\tb"), "a\tb\r\n", "interior tab literal")
+    t.check_eq(qp_str("olá"), "ol=C3=A1\r\n", "UTF-8 bytes encoded uppercase hex")
+    // Soft wrap at 75 chars, plus leading '.' right after soft wrap!
+    long75 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    t.check_eq(qp_str(long75 + ".x"), long75 + "=\r\n=2Ex\r\n", "soft wrap turns wrapped leading dot into =2E")
+    nil
+  })
+
+  t.test("header: folding, RFC 2047 UTF-8 encoding, addresses, domain, RFC 5322 date", () {
+    t.check_eq(hdr_text("Subject", "Short subject"), "Subject: Short subject\r\n", "short ascii subject")
+    long_sub = "word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11 word12 word13"
+    folded = hdr_text("Subject", long_sub)
+    t.check_eq(folded, "Subject: word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11\r\n word12 word13\r\n", "long ascii subject folds at exact column")
+    // Consecutive spaces > 998 force RFC 2047 encoding (RFC 5322 998-byte limit)
+    sp_buf = Buf.new(1005)
+    sp_buf.push_str("a")
+    for i in 0..995 {
+      _ = i
+      sp_buf.push_byte(32)
+    }
+    sp_buf.push_str("b")
+    t.check(hdr_text("Subject", sp_buf.to_s()).starts_with("Subject: =?UTF-8?B?"), "995 consecutive spaces use RFC 2047")
+
+    // Display name with RFC 5322 specials (comma / spoofed angle brackets) is safely RFC 2047 encoded
+    spoof = hdr_addr("From", "Alice <spoof@evil.com>, Bob <legit@example.com>")
+    t.check(spoof.starts_with("From: =?UTF-8?B?") && spoof.ends_with(" <legit@example.com>\r\n"), "display name with specials encoded safely")
+    t.check(!spoof.contains("spoof@evil.com"), "spoofed address not emitted raw")
+    t.check_eq(hdr_addr("From", " \t\"João\"\t <joao@example.com>"), "From: =?UTF-8?B?Sm/Do28=?= <joao@example.com>\r\n", "exact quoted UTF-8 display name encoded without quotes")
+    t.check_eq(hdr_addr("From", " \tAlice\t <alice@example.com>"), "From:  \tAlice\t <alice@example.com>\r\n", "plain ascii display name preserved")
+    t.check(hdr_text("Subject", "Olá Mundo").starts_with("Subject: =?UTF-8?B?"), "non-ascii subject uses RFC 2047 B")
+
+    // Multi-word UTF-8 encoded subject splits cleanly on UTF-8 char boundaries
+    utf8_long = "áéíóúáéíóúáéíóúáéíóúáéíóúáéíóú"
+    enc_utf8 = hdr_text("Subject", utf8_long)
+    t.check(enc_utf8.contains("?=\r\n =?UTF-8?B?"), "long UTF-8 subject splits into multiple encoded words")
+
+    // Very long single ASCII word (> 998) uses encoded words
+    huge = Buf.new(1010)
+    for i in 0..1005 {
+      _ = i
+      huge.push_byte(97)
+    }
+    t.check(hdr_text("Subject", huge.to_s()).starts_with("Subject: =?UTF-8?B?"), "word > 998 uses encoded words")
+
+    // Address formatting
+    t.check_eq(hdr_addr("From", "plain@example.com"), "From: plain@example.com\r\n", "bare address")
+    t.check_eq(hdr_addr("From", "Alice <alice@example.com>"), "From: Alice <alice@example.com>\r\n", "ascii display name")
+    t.check(hdr_addr("From", " \t\"João\"\t <joao@example.com>").starts_with("From: =?UTF-8?B?"), "quoted UTF-8 display name with tabs encoded without quotes")
+    t.check_eq(hdr_addrs("To", ["a@ex.com", "b@ex.com"]), "To: a@ex.com,\r\n b@ex.com\r\n", "multiple addresses folded")
+
+    // Bare address & domain extraction
+    t.check_eq(header_bare_address("Alice <a@b.com>"), "a@b.com", "bare_address angle")
+    t.check_eq(header_bare_address("a@b.com"), "a@b.com", "bare_address plain")
+    t.check_eq(header_bare_address("bad>"), "bad>", "bare_address no <")
+    t.check_eq(header_domain("Alice <a@sub.example.com>"), "sub.example.com", "domain extracted")
+    t.check_eq(header_domain("localuser"), "", "domain empty when no @")
+
+    // RFC 5322 date vectors (pre-epoch, epoch, leap day, modern date)
+    t.check_eq(rfc5322_date(-1), "Wed, 31 Dec 1969 23:59:59 +0000", "pre-epoch date")
+    t.check_eq(rfc5322_date(-62167219200), "Sat, 01 Jan 0000 00:00:00 +0000", "negative era date")
+    t.check_eq(rfc5322_date(0), "Thu, 01 Jan 1970 00:00:00 +0000", "epoch date")
+    t.check_eq(rfc5322_date(1709164800), "Thu, 29 Feb 2024 00:00:00 +0000", "leap day 2024-02-29")
+    t.check_eq(rfc5322_date(1798300800), "Sat, 26 Dec 2026 16:00:00 +0000", "2026-12-26 date")
+    nil
+  })
+
+  t.test("Email.build and message_write: text-only, multipart, cc/bcc, reply_to, validation", () {
+    t.check(switch Email.build("", "a@b", "s", "t") { case SmtpError { true } else { false } }, "empty from rejected")
+    t.check(switch Email.build("a@b\r\nX: 1", "a@b", "s", "t") { case SmtpError { true } else { false } }, "CRLF in from rejected")
+    t.check(switch Email.build("a@b", "", "s", "t") { case SmtpError { true } else { false } }, "empty single to rejected")
+    empty_to: Array(String) = []
+    t.check(switch Email.build("a@b", empty_to, "s", "t") { case SmtpError { true } else { false } }, "empty to array rejected")
+    t.check(switch Email.build("a@b", ["a@b", "bad\n@b"], "s", "t") { case SmtpError { true } else { false } }, "LF in to array rejected")
+    t.check(switch Email.build("a@b", "a@b", "s", "t", cc: ["bad\r"]) { case SmtpError { true } else { false } }, "CR in cc rejected")
+    t.check(switch Email.build("a@b", "a@b", "s", "t", bcc: [""]) { case SmtpError { true } else { false } }, "empty bcc rejected")
+    t.check(switch Email.build("a@b", "a@b", "", "t") { case SmtpError { true } else { false } }, "empty subject rejected")
+    t.check(switch Email.build("a@b", "a@b", "s", "") { case SmtpError { true } else { false } }, "empty text rejected")
+    t.check(switch Email.build("a@b", "a@b", "s", "t", reply_to: " ") { case SmtpError { true } else { false } }, "blank reply_to rejected")
+
+    // Text-only email with fallback domain
+    e1 = Email.build("local", "u@ex.com", "Hi", "Hello") else _ { panic("e1") }
+    b1 = Buf.new(256)
+    message_write(b1, e1, unix_sec: 0, token: "deadbeef")
+    s1 = b1.to_s()
+    t.check(s1.contains("Date: Thu, 01 Jan 1970 00:00:00 +0000\r\n"), "Date header")
+    t.check(s1.contains("Message-ID: <deadbeef@localhost>\r\n"), "fallback localhost domain")
+    t.check(s1.contains("Content-Type: text/plain; charset=UTF-8\r\n"), "text/plain")
+    t.check(!s1.contains("multipart/alternative"), "no multipart for text-only")
+
+    // Multipart with cc, bcc, reply_to
+    e2 = Email.build(
+      "App <no-reply@example.com>",
+      ["a@example.com"],
+      "Verify",
+      "Plain",
+      html: "<p>HTML</p>",
+      reply_to: "help@example.com",
+      cc: ["cc@example.com"],
+      bcc: ["secret@example.com"]
+    ) else _ { panic("e2") }
+    t.check_eq(e2.all_recipients().size, 3, "all_recipients includes to + cc + bcc")
+    b2 = Buf.new(512)
+    message_write(b2, e2, unix_sec: 0, token: "cafe1234")
+    s2 = b2.to_s()
+    t.check(s2.contains("Cc: cc@example.com\r\n"), "Cc header included")
+    t.check(!s2.contains("secret@example.com"), "Bcc never appears in headers")
+    t.check(s2.contains("Reply-To: help@example.com\r\n"), "Reply-To header included")
+    t.check(s2.contains("Message-ID: <cafe1234@example.com>\r\n"), "Message-ID domain")
+    t.check(s2.contains("boundary=\"=_cafe1234\""), "multipart boundary")
+    t.check(s2.contains("Content-Type: text/html; charset=UTF-8\r\n"), "HTML part present")
+    nil
+  })
+
+  t.test("Config.build, Config.from_env, parse_tls_mode, default_port", () {
+    t.check_eq(default_port(TlsMode.starttls), 587, "starttls port 587")
+    t.check_eq(default_port(TlsMode.implicit), 465, "implicit port 465")
+    t.check_eq(default_port(TlsMode.none), 25, "none port 25")
+
+    t.check(switch parse_tls_mode("STARTTLS") { case m: TlsMode { m == TlsMode.starttls } else { false } }, "parse STARTTLS")
+    t.check(switch parse_tls_mode("Implicit") { case m: TlsMode { m == TlsMode.implicit } else { false } }, "parse Implicit")
+    t.check(switch parse_tls_mode("none") { case m: TlsMode { m == TlsMode.none } else { false } }, "parse none")
+    t.check(switch parse_tls_mode("ssl") { case ConfigError { true } else { false } }, "parse invalid tls")
+
+    t.check(switch Config.build("") { case ConfigError { true } else { false } }, "empty host")
+    t.check(switch Config.build("h", port: 0) { case ConfigError { true } else { false } }, "port 0")
+    t.check(switch Config.build("h", port: 65536) { case ConfigError { true } else { false } }, "port 65536")
+    t.check(switch Config.build("h", username: "u") { case ConfigError { true } else { false } }, "user without pass")
+    t.check(switch Config.build("h", password: "p") { case ConfigError { true } else { false } }, "pass without user")
+    t.check(switch Config.build("h", username: "", password: "p") { case ConfigError { true } else { false } }, "empty user")
+    t.check(switch Config.build("h", username: "u", password: "") { case ConfigError { true } else { false } }, "empty pass")
+    t.check(switch Config.build("h", tls: TlsMode.none, username: "u", password: "p") { case ConfigError { true } else { false } }, "AUTH with tls:none refused")
+    t.check(switch Config.build("h", helo_name: "bad host") { case ConfigError { true } else { false } }, "space in helo_name")
+    t.check(switch Config.build("h", client_cert: "a.pem") { case ConfigError { true } else { false } }, "half mTLS cert")
+    t.check(switch Config.build("h", connect_timeout_ms: 0) { case ConfigError { true } else { false } }, "zero timeout")
+
+    cfg = Config.build("mail.example.com", username: "u", password: "p") else _ { panic("cfg") }
+    t.check_eq(cfg.port, 587, "default port 587")
+    t.check(cfg.helo_name.size > 0, "default helo_name from net.hostname()")
+    c_p1 = Config.build("h", port: 1) else _ { panic("p1") }
+    t.check_eq(c_p1.port, 1, "port 1 boundary allowed")
+    c_pmax = Config.build("h", port: 65535) else _ { panic("pmax") }
+    t.check_eq(c_pmax.port, 65535, "port 65535 boundary allowed")
+    c_helo = Config.build("h", helo_name: "!~") else _ { panic("helo") }
+    t.check_eq(c_helo.helo_name, "!~", "helo_name 33/126 boundary allowed")
+
+    nul_s = Buf.new(3)
+    nul_s.push_str("a")
+    nul_s.push_byte(0)
+    nul_s.push_str("b")
+    t.check(switch Config.build("h", username: nul_s.to_s(), password: "p") { case ConfigError { true } else { false } }, "NUL in username rejected")
+    t.check(switch Config.build("h", username: "u", password: nul_s.to_s()) { case ConfigError { true } else { false } }, "NUL in password rejected")
+
+    // from_env & from_lookup full coverage
+    t.check(switch Config.from_env(prefix: "AVSMTP_MISSING_") { case e: ConfigError { e.message().contains("HOST") } else { false } }, "missing HOST env")
+    t.check(switch smtp.Client.from_env(prefix: "AVSMTP_MISSING_") { case ConfigError { true } else { false } }, "Client.from_env error")
+
+    env_map = [
+      "T_HOST": "mx.example.com",
+      "T_PORT": "2525",
+      "T_TLS": "implicit",
+      "T_USERNAME": "u",
+      "T_PASSWORD": "p",
+      "T_CA_FILE": "/tmp/ca.pem",
+      "T_CLIENT_CERT": "/tmp/c.pem",
+      "T_CLIENT_KEY": "/tmp/c.key"
+    ]
+    c_ok = Config.from_lookup((k: String) { env_map[k] }, prefix: "T_") else _ { panic("from_lookup ok") }
+    t.check_eq(c_ok.host, "mx.example.com", "from_lookup host")
+    t.check_eq(c_ok.port, 2525, "from_lookup port")
+    t.check(c_ok.tls == TlsMode.implicit, "from_lookup tls")
+    t.check_eq(c_ok.ca_file, "/tmp/ca.pem", "from_lookup ca_file")
+
+    env_bad_port = ["T_HOST": "mx", "T_PORT": "abc"]
+    t.check(switch Config.from_lookup((k: String) { env_bad_port[k] }, prefix: "T_") { case ConfigError { true } else { false } }, "from_lookup invalid port")
+    env_empty_port = ["T_HOST": "mx", "T_PORT": ""]
+    t.check(switch Config.from_lookup((k: String) { env_empty_port[k] }, prefix: "T_") { case ConfigError { true } else { false } }, "from_lookup empty port")
+    env_bad_tls = ["T_HOST": "mx", "T_TLS": "bogus"]
+    t.check(switch Config.from_lookup((k: String) { env_bad_tls[k] }, prefix: "T_") { case ConfigError { true } else { false } }, "from_lookup invalid tls")
+
+    nul_buf = Buf.new(4)
+    nul_buf.push_str("a")
+    nul_buf.push_byte(0)
+    t.check(switch Config.build("h", ca_file: nul_buf.to_s()) { case ConfigError { true } else { false } }, "NUL in ca_file rejected")
+    t.check(switch Config.build("h", helo_name: "ok\x7f") { case ConfigError { true } else { false } }, "DEL in helo_name rejected")
+    nil
+  })
+
+  t.test("Session bottom-up: STARTTLS + AUTH PLAIN, AUTH LOGIN, implicit, errors, redaction", () {
+    // Envelope & Reply-To validation + direct Session.run security invariants
+    bad_from = Email.build("joão@example.com", "a@b.com", "s", "t") else _ { panic("bf") }
+    t.check(if _ = session_check_email(bad_from) { true } else { false }, "non-ASCII from rejected")
+    bad_to = Email.build("a@b.com", "bad addr@b.com", "s", "t") else _ { panic("bt") }
+    t.check(if _ = session_check_email(bad_to) { true } else { false }, "space in recipient rejected")
+    bad_rt = Email.build("a@b.com", "b@b.com", "s", "t", reply_to: "bad addr@b.com") else _ { panic("brt") }
+    t.check(if _ = session_check_email(bad_rt) { true } else { false }, "space in reply_to rejected")
+
+    // Direct Session.run refuses plaintext AUTH, invalid helo_name, and unsupported envelope
+    t.check(switch Session.new(MockWire.new([]).to_transport(), TlsMode.none, "c", "u", "p").run(sample_email()) { case e: SmtpError { e.message().contains("AUTH needs TLS") } else { false } }, "Session.run refuses AUTH on TlsMode.none")
+    t.check(switch Session.new(MockWire.new([]).to_transport(), TlsMode.none, "bad helo").run(sample_email()) { case e: SmtpError { e.message().contains("helo_name") } else { false } }, "Session.run refuses invalid helo_name")
+    t.check(switch Session.new(MockWire.new([]).to_transport(), TlsMode.none, "c").run(bad_from) { case e: SmtpError { e.message().contains("not supported") } else { false } }, "Session.run validates envelope")
+
+    // 1. STARTTLS (with trailing space!) + AUTH PLAIN happy path
+    w1 = MockWire.new([
+      "220 mx.example ESMTP",
+      "250-mx.example",
+      "250 STARTTLS ",
+      "220 2.0.0 ready",
+      "250-mx.example",
+      "250 AUTH PLAIN LOGIN",
+      "235 2.7.0 ok",
+      "250 2.1.0 ok",
+      "250 2.1.0 ok",
+      "354 end with .",
+      "250 2.0.0 queued",
+      "221 bye"
+    ])
+    s1 = Session.new(w1.to_transport(), TlsMode.starttls, "client.local", "alice", "s3cr3t")
+    r1 = s1.run(sample_email(), unix_sec: 0, token: "abc")
+    t.check(switch r1 { case SmtpError { false } else { true } }, "STARTTLS (trailing space) + AUTH PLAIN succeeds")
+    t.check_eq(w1.tls_upgrades, 1, "exactly 1 TLS upgrade")
+    t.check(w1.closed, "transport closed")
+
+    // 2. Implicit TLS + AUTH=LOGIN (legacy '=' syntax)
+    w2 = MockWire.new([
+      "220 mx.example ESMTP",
+      "250-mx.example",
+      "250 AUTH=LOGIN",
+      "334 VXNlcm5hbWU6",
+      "334 UGFzc3dvcmQ6",
+      "235 2.7.0 ok",
+      "250 2.1.0 ok",
+      "251 2.1.5 forwarded",
+      "354 end with .",
+      "250 2.0.0 queued",
+      "221 bye"
+    ])
+    s2 = Session.new(w2.to_transport(), TlsMode.implicit, "client.local", "alice", "s3cr3t")
+    r2 = s2.run(sample_email(), unix_sec: 0, token: "abc")
+    t.check(switch r2 { case SmtpError { false } else { true } }, "implicit TLS + AUTH LOGIN + 251 succeeds")
+    t.check_eq(w2.tls_upgrades, 1, "implicit TLS ran starttls once")
+
+    // 3. STARTTLS downgrade refused (server omits STARTTLS)
+    w3 = MockWire.new(["220 mx.example ESMTP", "250-mx.example", "250 SIZE 1000", "221 bye"])
+    s3 = Session.new(w3.to_transport(), TlsMode.starttls, "client.local")
+    r3 = s3.run(sample_email())
+    t.check(switch r3 { case e: SmtpError { e.message().contains("does not offer STARTTLS") } else { false } }, "STARTTLS downgrade refused")
+
+    // 4. No supported AUTH mechanism
+    w4 = MockWire.new(["220 mx", "250-mx", "250 AUTH CRAM-MD5", "221 bye"])
+    s4 = Session.new(w4.to_transport(), TlsMode.implicit, "client.local", "alice", "s3cr3t")
+    r4 = s4.run(sample_email())
+    t.check(switch r4 { case e: SmtpError { e.message().contains("no supported AUTH") } else { false } }, "unsupported AUTH refused")
+
+    // 5. Credential redaction in error message (both raw and base64)
+    b64_pw = "supersecret".bytes.to_base64()
+    w5 = MockWire.new(["220 mx", "250-mx", "250 AUTH PLAIN", "535 bad alice supersecret ${b64_pw}", "221 bye"])
+    s5 = Session.new(w5.to_transport(), TlsMode.implicit, "client.local", "alice", "supersecret")
+    r5 = s5.run(sample_email())
+    t.check(switch r5 {
+      case e: SmtpError {
+        m = e.message()
+        !m.contains("alice") && !m.contains("supersecret") && !m.contains(b64_pw) && m.contains("[redacted]")
+      }
+      else { false }
+    }, "error redacts username, password, and base64 forms")
+
+    // 6. Recipient refused sends RSET then QUIT
+    w6 = MockWire.new(["220 mx", "250 mx", "250 ok", "550 no such user", "250 rset", "221 bye"])
+    s6 = Session.new(w6.to_transport(), TlsMode.none, "client.local")
+    r6 = s6.run(sample_email())
+    t.check(switch r6 { case e: SmtpError { e.message().contains("550") && e.message().contains("to@example.com") } else { false } }, "RCPT 550 reports recipient")
+    has_rset = false
+    for wr in w6.writes {
+      if wr == "RSET\r\n" { has_rset = true }
+    }
+    t.check(has_rset, "RSET sent on recipient refusal")
+
+    // 7. Malformed reply (bad code, mismatched multiline code, bad separator, >100 lines)
+    w7 = MockWire.new(["bad reply"])
+    s7 = Session.new(w7.to_transport(), TlsMode.none, "client.local")
+    t.check(switch s7.run(sample_email()) { case e: SmtpError { e.message().contains("invalid reply") } else { false } }, "non-numeric code rejected")
+
+    w8 = MockWire.new(["250-first", "251 mismatched"])
+    s8 = Session.new(w8.to_transport(), TlsMode.none, "client.local")
+    t.check(switch s8.run(sample_email()) { case e: SmtpError { e.message().contains("invalid reply") } else { false } }, "mismatched multiline code rejected")
+
+    w9 = MockWire.new(["220Xbadsep"])
+    s9 = Session.new(w9.to_transport(), TlsMode.none, "client.local")
+    t.check(switch s9.run(sample_email()) { case e: SmtpError { e.message().contains("invalid reply") } else { false } }, "invalid separator rejected")
+
+    // 8. EOF / write failure / starttls failure / >100 lines / AUTH LOGIN failure / MAIL & DATA errors
+    w10 = MockWire.new([])
+    s10 = Session.new(w10.to_transport(), TlsMode.none, "client.local")
+    t.check(switch s10.run(sample_email()) { case e: SmtpError { e.message() == "mail send failed" } else { false } }, "EOF returns mail send failed")
+
+    w11 = MockWire.new(["220 mx", "250-mx", "250 STARTTLS", "220 ready"])
+    w11.fail_starttls = true
+    s11 = Session.new(w11.to_transport(), TlsMode.starttls, "client.local")
+    t.check(switch s11.run(sample_email()) { case e: SmtpError { e.message() == "mail send failed" } else { false } }, "STARTTLS failure returns mail send failed")
+
+    w12 = MockWire.new(["220 mx"])
+    w12.fail_starttls = true
+    s12 = Session.new(w12.to_transport(), TlsMode.implicit, "client.local")
+    t.check(switch s12.run(sample_email()) { case e: SmtpError { e.message() == "mail send failed" } else { false } }, "implicit TLS failure returns mail send failed")
+
+    many: Array(String?) = []
+    for i in 0..105 {
+      _ = i
+      many.push("220-line")
+    }
+    many.push("220 done")
+    w13 = MockWire.new(many)
+    s13 = Session.new(w13.to_transport(), TlsMode.none, "client.local")
+    t.check(switch s13.run(sample_email()) { case e: SmtpError { e.message().contains("invalid reply") } else { false } }, ">100 multiline reply rejected")
+
+    // Greeting 421, EHLO 500, MAIL 550, DATA 554, post-DATA 452, AUTH LOGIN failures
+    t.check(switch Session.new(MockWire.new(["421 busy", "221 bye"]).to_transport(), TlsMode.none, "c").run(sample_email()) { case e: SmtpError { e.message().contains("421") } else { false } }, "greeting 421")
+    t.check(switch Session.new(MockWire.new(["220 ok", "500 no ehlo", "221 bye"]).to_transport(), TlsMode.none, "c").run(sample_email()) { case e: SmtpError { e.message().contains("500") } else { false } }, "EHLO 500")
+    t.check(switch Session.new(MockWire.new(["220 ok", "250 ok", "550 bad sender", "221 bye"]).to_transport(), TlsMode.none, "c").run(sample_email()) { case e: SmtpError { e.message().contains("550") } else { false } }, "MAIL 550")
+    t.check(switch Session.new(MockWire.new(["220 ok", "250 ok", "250 ok", "250 ok", "554 no data", "221 bye"]).to_transport(), TlsMode.none, "c").run(sample_email()) { case e: SmtpError { e.message().contains("554") } else { false } }, "DATA 554")
+    t.check(switch Session.new(MockWire.new(["220 ok", "250 ok", "250 ok", "250 ok", "354 go", "452 full", "221 bye"]).to_transport(), TlsMode.none, "c").run(sample_email()) { case e: SmtpError { e.message().contains("452") } else { false } }, "post-DATA 452")
+    t.check(switch Session.new(MockWire.new(["220 ok", "250-ok", "250 AUTH LOGIN", "504 no", "221 bye"]).to_transport(), TlsMode.implicit, "c", "u", "p").run(sample_email()) { case e: SmtpError { e.message().contains("504") } else { false } }, "AUTH LOGIN step 1 fail")
+    t.check(switch Session.new(MockWire.new(["220 ok", "250-ok", "250 AUTH LOGIN", "334 u", "535 no", "221 bye"]).to_transport(), TlsMode.implicit, "c", "u", "p").run(sample_email()) { case e: SmtpError { e.message().contains("535") } else { false } }, "AUTH LOGIN step 2 fail")
+    t.check(switch Session.new(MockWire.new(["220 ok", "250-ok", "250 AUTH LOGIN", "334 u", "334 p", "535 bad", "221 bye"]).to_transport(), TlsMode.implicit, "c", "u", "p").run(sample_email()) { case e: SmtpError { e.message().contains("535") } else { false } }, "AUTH LOGIN step 3 fail")
+    // Password-only redaction (username nil)
+    w_pwonly = MockWire.new(["421 leak pwonly123", "221 bye"])
+    t.check(switch Session.new(w_pwonly.to_transport(), TlsMode.implicit, "c", nil, "pwonly123").run(sample_email()) { case e: SmtpError { !e.message().contains("pwonly123") && e.message().contains("[redacted]") } else { false } }, "password redacted even when username is nil")
+
+    te = TransportError { msg: "boom" }
+    t.check_eq(te.message(), "boom", "TransportError.message()")
+    nil
+  })
+
+  t.finish()
+}

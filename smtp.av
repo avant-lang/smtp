@@ -1,0 +1,337 @@
+// Pure-Avant SMTP client (RFC 5321, RFC 5322, RFC 2045, RFC 2047, RFC 3207, RFC 4954).
+// Supports STARTTLS (default, port 587), implicit TLS (port 465), and cleartext (port 25,
+// local/trusted networks only, AUTH refused), AUTH PLAIN & LOGIN, custom CA, and mTLS.
+
+import std.net
+import std.process
+import std.tls
+
+pub import smtp.quoted_printable { qp_write }
+pub import smtp.header { header_bare_address, header_domain, header_write_address, header_write_addresses, header_write_text, rfc5322_date }
+pub import smtp.message { Email, SmtpError, message_write }
+pub import smtp.session { Session, TlsMode, Transport, TransportError, session_check_email, tls_transport }
+
+pub const default_connect_timeout_ms = 10000
+pub const default_read_timeout_ms = 30000
+pub const default_write_timeout_ms = 30000
+
+pub struct ConfigError: Error {
+  pub msg: String
+
+  pub fn message: String {
+    self.msg
+  }
+}
+
+pub fn default_port(mode: TlsMode): Int {
+  switch mode {
+    case starttls { 587 }
+    case implicit { 465 }
+    case none { 25 }
+  }
+}
+
+pub fn parse_tls_mode(raw: String): TlsMode | ConfigError {
+  if raw.eq_ignore_ascii_case("starttls") {
+    return TlsMode.starttls
+  }
+  if raw.eq_ignore_ascii_case("implicit") {
+    return TlsMode.implicit
+  }
+  if raw.eq_ignore_ascii_case("none") {
+    return TlsMode.none
+  }
+  ConfigError { msg: "tls must be starttls, implicit, or none" }
+}
+
+fn valid_helo_name(name: String): Bool {
+  bytes = name.bytes
+  if bytes.size == 0 {
+    return false
+  }
+  for i in 0..bytes.size {
+    b = bytes[i]
+    if b < 33 || b > 126 {
+      return false
+    }
+  }
+  true
+}
+
+fn has_nul(s: String): Bool {
+  bytes = s.bytes
+  for i in 0..bytes.size {
+    if bytes[i] == 0 {
+      return true
+    }
+  }
+  false
+}
+
+pub const class Config {
+  pub get host: String
+  pub get port: Int
+  pub get tls: TlsMode
+  pub get username: String?
+  pub get password: String?
+  pub get helo_name: String
+  pub get ca_file: String
+  pub get client_cert: String
+  pub get client_key: String
+  pub get insecure: Bool
+  pub get connect_timeout_ms: Int
+  pub get read_timeout_ms: Int
+  pub get write_timeout_ms: Int
+
+  fn initialize(
+    self.host,
+    self.port,
+    self.tls,
+    self.username,
+    self.password,
+    self.helo_name,
+    self.ca_file,
+    self.client_cert,
+    self.client_key,
+    self.insecure,
+    self.connect_timeout_ms,
+    self.read_timeout_ms,
+    self.write_timeout_ms
+  ) {
+  }
+
+  pub fn self.build(
+    host: String,
+    port: Int? = nil,
+    tls: TlsMode = TlsMode.starttls,
+    username: String? = nil,
+    password: String? = nil,
+    helo_name: String = "",
+    ca_file: String = "",
+    client_cert: String = "",
+    client_key: String = "",
+    insecure: Bool = false,
+    connect_timeout_ms: Int = default_connect_timeout_ms,
+    read_timeout_ms: Int = default_read_timeout_ms,
+    write_timeout_ms: Int = default_write_timeout_ms
+  ): Config | ConfigError {
+    if host.size == 0 || has_nul(host) {
+      return ConfigError { msg: "host must not be empty" }
+    }
+    resolved_port = port ?? default_port(tls)
+    if resolved_port < 1 || resolved_port > 65535 {
+      return ConfigError { msg: "port must be between 1 and 65535" }
+    }
+    has_u = if _ = username { true } else { false }
+    has_p = if _ = password { true } else { false }
+    if has_u || has_p {
+      u = username ?? ""
+      p = password ?? ""
+      if !has_u || !has_p {
+        return ConfigError { msg: "username and password must be set together" }
+      }
+      if u.size == 0 || has_nul(u) {
+        return ConfigError { msg: "username must be non-empty and contain no NUL bytes" }
+      }
+      if p.size == 0 || has_nul(p) {
+        return ConfigError { msg: "password must be non-empty and contain no NUL bytes" }
+      }
+      if tls == TlsMode.none {
+        return ConfigError { msg: "AUTH needs TLS: use starttls or implicit" }
+      }
+    }
+    helo = if helo_name.size > 0 { helo_name } else { net.hostname() }
+    if !valid_helo_name(helo) {
+      return ConfigError { msg: "helo_name must be printable ASCII with no space" }
+    }
+    if (client_cert.size > 0) != (client_key.size > 0) {
+      return ConfigError { msg: "client_cert and client_key must both be set or both be empty" }
+    }
+    if has_nul(ca_file) || has_nul(client_cert) || has_nul(client_key) {
+      return ConfigError { msg: "TLS paths must not contain NUL bytes" }
+    }
+    if connect_timeout_ms <= 0 || read_timeout_ms <= 0 || write_timeout_ms <= 0 {
+      return ConfigError { msg: "timeouts must be positive" }
+    }
+    Config.new(
+      host,
+      resolved_port,
+      tls,
+      username,
+      password,
+      helo,
+      ca_file,
+      client_cert,
+      client_key,
+      insecure,
+      connect_timeout_ms,
+      read_timeout_ms,
+      write_timeout_ms
+    )
+  }
+
+  // Builds Config from a custom lookup function (used by from_env and tests).
+  pub fn self.from_lookup(
+    lookup: fn(String): String?,
+    prefix: String = "SMTP_",
+    helo_name: String = "",
+    ca_file: String = "",
+    client_cert: String = "",
+    client_key: String = "",
+    insecure: Bool = false,
+    connect_timeout_ms: Int = default_connect_timeout_ms,
+    read_timeout_ms: Int = default_read_timeout_ms,
+    write_timeout_ms: Int = default_write_timeout_ms
+  ): Config | ConfigError {
+    host = lookup("${prefix}HOST") ?? ""
+    if host.size == 0 {
+      return ConfigError { msg: "${prefix}HOST must not be empty" }
+    }
+    port: Int? = nil
+    if raw_port = lookup_non_empty(lookup, "${prefix}PORT")? {
+      parsed = parse_pos_int(raw_port)
+      if parsed <= 0 {
+        return ConfigError { msg: "${prefix}PORT is invalid" }
+      }
+      port = parsed
+    }
+    mode = TlsMode.starttls
+    if raw_tls = lookup_non_empty(lookup, "${prefix}TLS")? {
+      mode = parse_tls_mode(raw_tls) else _ {
+        return ConfigError { msg: "${prefix}TLS must be starttls, implicit, or none" }
+      }
+    }
+    username = lookup_non_empty(lookup, "${prefix}USERNAME")?
+    password = lookup_non_empty(lookup, "${prefix}PASSWORD")?
+    eff_ca = if ca_file.size > 0 { ca_file } else { (lookup_non_empty(lookup, "${prefix}CA_FILE")?) ?? "" }
+    eff_ccert = if client_cert.size > 0 { client_cert } else { (lookup_non_empty(lookup, "${prefix}CLIENT_CERT")?) ?? "" }
+    eff_ckey = if client_key.size > 0 { client_key } else { (lookup_non_empty(lookup, "${prefix}CLIENT_KEY")?) ?? "" }
+
+    Config.build(
+      host,
+      port: port,
+      tls: mode,
+      username: username,
+      password: password,
+      helo_name: helo_name,
+      ca_file: eff_ca,
+      client_cert: eff_ccert,
+      client_key: eff_ckey,
+      insecure: insecure,
+      connect_timeout_ms: connect_timeout_ms,
+      read_timeout_ms: read_timeout_ms,
+      write_timeout_ms: write_timeout_ms
+    )
+  }
+
+  // Builds Config from environment variables (default prefix "SMTP_"):
+  // <P>HOST (required), <P>PORT, <P>TLS (starttls|implicit|none),
+  // <P>USERNAME, <P>PASSWORD, <P>CA_FILE, <P>CLIENT_CERT, <P>CLIENT_KEY.
+  // An optional variable that is set to "" is rejected.
+  pub fn self.from_env(
+    prefix: String = "SMTP_",
+    helo_name: String = "",
+    ca_file: String = "",
+    client_cert: String = "",
+    client_key: String = "",
+    insecure: Bool = false,
+    connect_timeout_ms: Int = default_connect_timeout_ms,
+    read_timeout_ms: Int = default_read_timeout_ms,
+    write_timeout_ms: Int = default_write_timeout_ms
+  ): Config | ConfigError {
+    Config.from_lookup(
+      (k: String) { process.env(k) },
+      prefix: prefix,
+      helo_name: helo_name,
+      ca_file: ca_file,
+      client_cert: client_cert,
+      client_key: client_key,
+      insecure: insecure,
+      connect_timeout_ms: connect_timeout_ms,
+      read_timeout_ms: read_timeout_ms,
+      write_timeout_ms: write_timeout_ms
+    )
+  }
+}
+
+fn lookup_non_empty(lookup: fn(String): String?, name: String): String? | ConfigError {
+  if v = lookup(name) {
+    if v.size == 0 {
+      return ConfigError { msg: "${name} must not be empty" }
+    }
+    return v
+  }
+  nil
+}
+
+fn parse_pos_int(raw: String): Int {
+  bytes = raw.bytes
+  if bytes.size == 0 || bytes.size > 9 {
+    return -1
+  }
+  v = 0
+  for i in 0..bytes.size {
+    b = bytes[i]
+    if b < 48 || b > 57 {
+      return -1
+    }
+    v = v * 10 + (b - 48)
+  }
+  v
+}
+
+// Thread-safe immutable SMTP client. Each send() opens one fresh TCP/TLS
+// connection, executes one SMTP dialog, and closes it.
+pub const class Client {
+  pub get config: Config
+
+  pub fn initialize(self.config) {
+  }
+
+  pub fn self.from_env(
+    prefix: String = "SMTP_",
+    helo_name: String = "",
+    ca_file: String = "",
+    client_cert: String = "",
+    client_key: String = "",
+    insecure: Bool = false
+  ): Client | ConfigError {
+    cfg = Config.from_env(
+      prefix: prefix,
+      helo_name: helo_name,
+      ca_file: ca_file,
+      client_cert: client_cert,
+      client_key: client_key,
+      insecure: insecure
+    )?
+    Client.new(cfg)
+  }
+
+  pub fn send(email: Email): Void | SmtpError {
+    if err = session_check_email(email) {
+      return err
+    }
+    conn = tls.connect_tcp(self.config.host, self.config.port, timeout_ms: self.config.connect_timeout_ms) else _ {
+      return SmtpError { msg: "mail send failed" }
+    }
+    _ = conn.set_read_timeout(self.config.read_timeout_ms)
+    _ = conn.set_write_timeout(self.config.write_timeout_ms)
+    tr = tls_transport(
+      conn,
+      self.config.host,
+      self.config.insecure,
+      self.config.ca_file,
+      self.config.client_cert,
+      self.config.client_key,
+      read_timeout_ms: self.config.read_timeout_ms
+    )
+    sess = Session.new(
+      tr,
+      self.config.tls,
+      self.config.helo_name,
+      self.config.username,
+      self.config.password
+    )
+    sess.run(email)
+  }
+}

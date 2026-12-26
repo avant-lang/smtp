@@ -1,0 +1,279 @@
+// RFC 5322 & RFC 2047 header formatting and address helpers.
+
+import std.base64
+
+const hdr_fold_at = 78
+const hdr_line_limit = 998
+// 39 UTF-8 bytes = 52 base64 chars; "=?UTF-8?B?" + 52 + "?=" = 64 chars.
+const hdr_word_bytes = 39
+
+const hdr_space = 32
+const hdr_tab = 9
+const hdr_quote = 34
+const hdr_less = 60
+const hdr_more = 62
+const hdr_at = 64
+
+fn angle_start(bytes: Bytes): Int? {
+  if bytes.size == 0 || bytes[bytes.size - 1] != hdr_more {
+    return nil
+  }
+  i = bytes.size - 1
+  while i >= 0 {
+    if bytes[i] == hdr_less {
+      return i
+    }
+    i -= 1
+  }
+  nil
+}
+
+fn has_rfc5322_special(bytes: Bytes, start: Int, stop: Int): Bool {
+  i = start
+  while i < stop {
+    b = bytes[i]
+    // RFC 5322 specials: ( ) < > [ ] : ; @ \ , . "
+    if b == 40 || b == 41 || b == 60 || b == 62 || b == 91 || b == 93 ||
+    b == 58 || b == 59 || b == 64 || b == 92 || b == 44 || b == 46 || b == 34 {
+      return true
+    }
+    i += 1
+  }
+  false
+}
+
+fn longest_space_run(bytes: Bytes): Int {
+  longest = 0
+  run = 0
+  for i in 0..bytes.size {
+    if bytes[i] == hdr_space {
+      run += 1
+      if run > longest {
+        longest = run
+      }
+    } else {
+      run = 0
+    }
+  }
+  longest
+}
+fn is_plain_ascii(bytes: Bytes, start: Int, stop: Int): Bool {
+  i = start
+  while i < stop {
+    b = bytes[i]
+    if !((b >= 32 && b <= 126) || b == hdr_tab) {
+      return false
+    }
+    i += 1
+  }
+  true
+}
+
+fn longest_word(bytes: Bytes): Int {
+  longest = 0
+  run = 0
+  for i in 0..bytes.size {
+    if bytes[i] == hdr_space {
+      run = 0
+    } else {
+      run += 1
+      if run > longest {
+        longest = run
+      }
+    }
+  }
+  longest
+}
+
+fn write_folded(out: Buf, bytes: Bytes, start_col: Int) {
+  size = bytes.size
+  col = start_col
+  for i in 0..size {
+    b = bytes[i]
+    if b == hdr_space && i > 0 && i + 1 < size && bytes[i + 1] != hdr_space {
+      stop = i + 1
+      while stop < size && bytes[stop] != hdr_space {
+        stop += 1
+      }
+      if col + (stop - i) > hdr_fold_at {
+        out.push_str("\r\n")
+        col = 0
+      }
+    }
+    out.push_byte(b)
+    col += 1
+  }
+}
+
+fn write_encoded_range(out: Buf, bytes: Bytes, range_start: Int, range_stop: Int) {
+  start = range_start
+  while start < range_stop {
+    stop = start + hdr_word_bytes
+    if stop > range_stop {
+      stop = range_stop
+    }
+    // Never split inside a UTF-8 multi-byte sequence (continuation bytes 10xxxxxx).
+    step = 0
+    while step < 3 && stop < range_stop && (bytes[stop] & 0xc0) == 0x80 {
+      stop -= 1
+      step += 1
+    }
+    if start > range_start {
+      out.push_str("\r\n ")
+    }
+    out.push_str("=?UTF-8?B?")
+    _ = bytes.slice(start, stop).to_base64_into(out)
+    out.push_str("?=")
+    start = stop
+  }
+}
+
+// Writes "Name: value\r\n" for free text headers (e.g. Subject).
+pub fn header_write_text(out: Buf, name: String, value: String) {
+  out.push_str(name)
+  out.push_str(": ")
+  bytes = value.bytes
+  col = name.size + 2
+  if is_plain_ascii(bytes, 0, bytes.size) &&
+  longest_word(bytes) + col <= hdr_line_limit &&
+  longest_space_run(bytes) + col <= hdr_line_limit {
+    write_folded(out, bytes, col)
+  } else {
+    write_encoded_range(out, bytes, 0, bytes.size)
+  }
+  out.push_str("\r\n")
+}
+
+fn write_one_address(out: Buf, value: String) {
+  bytes = value.bytes
+  start = angle_start(bytes) ?? -1
+  if start < 0 {
+    out.push_bytes(bytes)
+    return
+  }
+  // Trim leading/trailing spaces and tabs from the display name.
+  first = 0
+  last = start
+  while first < last && (bytes[first] == hdr_space || bytes[first] == hdr_tab) {
+    first += 1
+  }
+  while last > first && (bytes[last - 1] == hdr_space || bytes[last - 1] == hdr_tab) {
+    last -= 1
+  }
+  if is_plain_ascii(bytes, first, last) &&
+  !has_rfc5322_special(bytes, first, last) &&
+  bytes.size <= hdr_line_limit {
+    out.push_bytes(bytes)
+    return
+  }
+  if last - first >= 2 && bytes[first] == hdr_quote && bytes[last - 1] == hdr_quote {
+    first += 1
+    last -= 1
+  }
+  if last > first {
+    write_encoded_range(out, bytes, first, last)
+    out.push_byte(hdr_space)
+  }
+  out.push_bytes(bytes.slice(start, bytes.size))
+}
+
+pub fn header_write_address(out: Buf, name: String, value: String) {
+  out.push_str(name)
+  out.push_str(": ")
+  write_one_address(out, value)
+  out.push_str("\r\n")
+}
+
+pub fn header_write_addresses(out: Buf, name: String, values: Array(String)) {
+  out.push_str(name)
+  out.push_str(": ")
+  for i in 0..values.size {
+    if i > 0 {
+      out.push_str(",\r\n ")
+    }
+    write_one_address(out, values[i])
+  }
+  out.push_str("\r\n")
+}
+
+// Extracts the bare address ("Name <a@b>" -> "a@b"; "a@b" -> "a@b").
+pub fn header_bare_address(value: String): String {
+  bytes = value.bytes
+  if start = angle_start(bytes) {
+    return bytes.slice(start + 1, bytes.size - 1).to_s()
+  }
+  value
+}
+
+// Extracts the domain part after the last '@' of the bare address, or "" if none.
+pub fn header_domain(value: String): String {
+  addr = header_bare_address(value)
+  bytes = addr.bytes
+  i = bytes.size - 1
+  while i >= 0 {
+    if bytes[i] == hdr_at {
+      return bytes.slice(i + 1, bytes.size).to_s()
+    }
+    i -= 1
+  }
+  ""
+}
+
+fn push_two_digits(out: Buf, n: Int) {
+  out.push_byte(48 + (n / 10))
+  out.push_byte(48 + (n % 10))
+}
+
+// Formats a UTC Unix timestamp (seconds) as RFC 5322 Date, e.g. "Thu, 01 Jan 1970 00:00:00 +0000".
+// Uses Howard Hinnant's civil-from-days algorithm (public domain).
+pub fn rfc5322_date(unix_sec: Int): String {
+  days = unix_sec / 86400
+  rem = unix_sec % 86400
+  if rem < 0 {
+    rem += 86400
+    days -= 1
+  }
+  hour = rem / 3600
+  minute = (rem % 3600) / 60
+  second = rem % 60
+
+  // 1970-01-01 was Thursday (dow = 4 where 0 = Sun).
+  dow = ((days + 4) % 7 + 7) % 7
+  wdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+  months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+  z = days + 719468
+  era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+  doe = z - era * 146097
+  yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+  y = yoe + era * 400
+  doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+  mp = (5 * doy + 2) / 153
+  day = doy - (153 * mp + 2) / 5 + 1
+  month = if mp < 10 { mp + 3 } else { mp - 9 }
+  year = if month <= 2 { y + 1 } else { y }
+
+  out = Buf.new(32)
+  out.push_str(wdays[dow])
+  out.push_str(", ")
+  push_two_digits(out, day)
+  out.push_byte(hdr_space)
+  out.push_str(months[month - 1])
+  out.push_byte(hdr_space)
+  if year >= 0 && year < 1000 {
+    out.push_byte(48 + ((year / 1000) % 10))
+    out.push_byte(48 + ((year / 100) % 10))
+    out.push_byte(48 + ((year / 10) % 10))
+    out.push_byte(48 + (year % 10))
+  } else {
+    out.push_str("${year}")
+  }
+  out.push_byte(hdr_space)
+  push_two_digits(out, hour)
+  out.push_byte(58)
+  push_two_digits(out, minute)
+  out.push_byte(58)
+  push_two_digits(out, second)
+  out.push_str(" +0000")
+  out.to_s()
+}

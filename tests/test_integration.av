@@ -1,0 +1,311 @@
+// Top-down integration tests for avant-smtp using a pure-Avant scripted SMTP server
+// over real TCP, STARTTLS, implicit TLS, and mTLS (std.tls.Listener).
+
+import smtp { Client, Config, Email, SmtpError, TlsMode }
+import std.process
+import std.sync
+import std.testing
+import std.tls
+
+class ScriptedResult {
+  pub commands: Array(String)
+  pub tls_flags: Array(Bool)
+  pub data: String
+
+  pub fn initialize(self.commands, self.tls_flags, self.data) {
+  }
+}
+
+fn conn_read_line(conn: tls.Conn, buf: Buf): String? {
+  while true {
+    sz = buf.size
+    view = buf.to_bytes()
+    for i in 0..sz {
+      if view[i] == 10 {
+        end_idx = if i > 0 && view[i - 1] == 13 { i - 1 } else { i }
+        line = view.slice(0, end_idx).to_s()
+        buf.consume(i + 1)
+        return line
+      }
+    }
+    got = conn.read_into(buf, 4096) else _ { return nil }
+    if got == 0 {
+      return nil
+    }
+  }
+  nil
+}
+
+fn serve_smtp_once(
+  srv_pem: String,
+  srv_key: String,
+  client_ca: String,
+  implicit_tls: Bool,
+  offer_starttls: Bool,
+  auth_line: String,
+  rcpt_reply: String,
+  pipeline_before_starttls: Bool,
+  port_ch: sync.Channel(Int)
+): ScriptedResult {
+  cmds: Array(String) = []
+  flags: Array(Bool) = []
+  data_buf = Buf.new(512)
+
+  listener = tls.listen(0, srv_pem, srv_key, host: "127.0.0.1", client_ca: client_ca) else _ {
+    _ = port_ch.send(0)
+    return ScriptedResult.new(cmds, flags, "")
+  }
+  defer { listener.close() }
+  _ = port_ch.send(listener.port())
+
+  conn = if implicit_tls {
+    listener.accept() else _ { return ScriptedResult.new(cmds, flags, "") }
+  } else {
+    listener.accept_plain() else _ { return ScriptedResult.new(cmds, flags, "") }
+  }
+  defer { conn.close() }
+
+  is_tls = implicit_tls
+  rbuf = Buf.new(512)
+  _ = conn.write_str("220 test.example ESMTP\r\n")
+
+  while true {
+    line = conn_read_line(conn, rbuf) ?? break
+    cmds.push(line)
+    flags.push(is_tls)
+    parts = line.split(" ")
+    verb = if parts.size > 0 { parts[0] } else { "" }
+
+    if verb.eq_ignore_ascii_case("EHLO") {
+      out = Buf.new(128)
+      out.push_str("250-test.example\r\n")
+      if offer_starttls && !is_tls {
+        out.push_str("250-STARTTLS\r\n")
+      }
+      if auth_line.size > 0 {
+        out.push_str("250-")
+        out.push_str(auth_line)
+        out.push_str("\r\n")
+      }
+      out.push_str("250 8BITMIME\r\n")
+      _ = conn.write(out.to_bytes())
+    } else if verb.eq_ignore_ascii_case("STARTTLS") {
+      if pipeline_before_starttls {
+        _ = conn.write_str("220 2.0.0 ready\r\n250 injected\r\n")
+      } else {
+        _ = conn.write_str("220 2.0.0 ready\r\n")
+      }
+      listener.upgrade_starttls(conn) else _ { break }
+      is_tls = true
+    } else if verb.eq_ignore_ascii_case("AUTH") {
+      if line.starts_with("AUTH PLAIN ") {
+        _ = conn.write_str("235 2.7.0 accepted\r\n")
+      } else if line.eq_ignore_ascii_case("AUTH LOGIN") {
+        _ = conn.write_str("334 VXNlcm5hbWU6\r\n")
+        u = conn_read_line(conn, rbuf) ?? break
+        cmds.push(u)
+        flags.push(is_tls)
+        _ = conn.write_str("334 UGFzc3dvcmQ6\r\n")
+        p = conn_read_line(conn, rbuf) ?? break
+        cmds.push(p)
+        flags.push(is_tls)
+        _ = conn.write_str("235 2.7.0 accepted\r\n")
+      } else {
+        _ = conn.write_str("504 5.5.4 unknown\r\n")
+      }
+    } else if verb.eq_ignore_ascii_case("MAIL") || verb.eq_ignore_ascii_case("RSET") {
+      _ = conn.write_str("250 2.1.0 ok\r\n")
+    } else if verb.eq_ignore_ascii_case("RCPT") {
+      _ = conn.write_str("${rcpt_reply}\r\n")
+    } else if verb.eq_ignore_ascii_case("DATA") {
+      _ = conn.write_str("354 end with .\r\n")
+      while true {
+        dl = conn_read_line(conn, rbuf) ?? break
+        if dl == "." {
+          break
+        }
+        data_buf.push_str(dl)
+        data_buf.push_str("\r\n")
+      }
+      _ = conn.write_str("250 2.0.0 queued\r\n")
+    } else if verb.eq_ignore_ascii_case("QUIT") {
+      _ = conn.write_str("221 2.0.0 bye\r\n")
+      break
+    } else {
+      _ = conn.write_str("500 unknown\r\n")
+    }
+  }
+  ScriptedResult.new(cmds, flags, data_buf.to_s())
+}
+
+fn serve_eof_midline(srv_pem: String, srv_key: String, ch: sync.Channel(Int)): Bool {
+  listener = tls.listen(0, srv_pem, srv_key, host: "127.0.0.1") else _ {
+    _ = ch.send(0)
+    return false
+  }
+  defer { listener.close() }
+  _ = ch.send(listener.port())
+  c = listener.accept_plain() else _ { return false }
+  _ = c.write_str("220")
+  c.close()
+  true
+}
+
+fn main: Int {
+  t = testing.Test.new()
+  dir = "/tmp/avant-smtp-int-${process.pid()}"
+  defer {
+    _ = process.run("rm", ["-rf", dir])
+  }
+  script = "set -e\n" +
+  "mkdir -p ${dir}\n" +
+  "openssl req -x509 -newkey rsa:2048 -nodes -keyout ${dir}/ca.key -out ${dir}/ca.pem -days 1 -subj '/CN=SmtpTestCA' 2>/dev/null\n" +
+  "openssl req -newkey rsa:2048 -nodes -keyout ${dir}/srv.key -out ${dir}/srv.csr -subj '/CN=localhost' 2>/dev/null\n" +
+  "printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\\n' > ${dir}/ext.cnf\n" +
+  "openssl x509 -req -in ${dir}/srv.csr -CA ${dir}/ca.pem -CAkey ${dir}/ca.key -CAcreateserial -out ${dir}/srv.pem -days 1 -extfile ${dir}/ext.cnf 2>/dev/null\n" +
+  "openssl req -newkey rsa:2048 -nodes -keyout ${dir}/cli.key -out ${dir}/cli.csr -subj '/CN=SmtpClient' 2>/dev/null\n" +
+  "openssl x509 -req -in ${dir}/cli.csr -CA ${dir}/ca.pem -CAkey ${dir}/ca.key -CAcreateserial -out ${dir}/cli.pem -days 1 2>/dev/null\n"
+  code = process.run("sh", ["-c", script]) else _ { panic("openssl") }
+  t.check_eq(code, 0, "generated test TLS certs")
+
+  srv_pem = "${dir}/srv.pem"
+  srv_key = "${dir}/srv.key"
+  ca_pem = "${dir}/ca.pem"
+  cli_pem = "${dir}/cli.pem"
+  cli_key = "${dir}/cli.key"
+
+  t.test("top-down: STARTTLS + AUTH PLAIN + multipart + Cc/Bcc over real TCP/TLS", () {
+    ch = sync.Channel(Int).new(1)
+    srv = spawn {
+      serve_smtp_once(srv_pem, srv_key, "", false, true, "AUTH PLAIN LOGIN", "250 2.1.0 ok", false, ch)
+    }
+    port = ch.recv(5000) ?? 0
+    t.check(port > 0, "server bound")
+
+    cfg = Config.build(
+      "127.0.0.1",
+      port: port,
+      tls: TlsMode.starttls,
+      username: "user@example.com",
+      password: "secret-password",
+      helo_name: "app.local",
+      ca_file: ca_pem
+    ) else e { panic(e.message()) }
+    email = Email.build(
+      "Vai de Black <noreply@example.com>",
+      ["a@example.com"],
+      "Bem-vindo à Vai de Black",
+      "Olá!\n.dot line",
+      html: "<p>Olá!</p>",
+      reply_to: "support@example.com",
+      cc: ["cc@example.com"],
+      bcc: ["bcc@example.com"]
+    ) else e { panic(e.message()) }
+
+    client = Client.new(cfg)
+    res = client.send(email)
+    t.check(switch res { case SmtpError { false } else { true } }, "STARTTLS + AUTH PLAIN send succeeded")
+
+    sr = switch srv.join() { case r: ScriptedResult { r } else { panic("join") } }
+    // Verify AUTH and MAIL ran over TLS (not plaintext!)
+    auth_over_tls = false
+    saw_bcc_rcpt = false
+    for i in 0..sr.commands.size {
+      if sr.commands[i].starts_with("AUTH PLAIN ") && sr.tls_flags[i] {
+        auth_over_tls = true
+      }
+      if sr.commands[i] == "RCPT TO:<bcc@example.com>" {
+        saw_bcc_rcpt = true
+      }
+    }
+    t.check(auth_over_tls, "AUTH PLAIN ran strictly over TLS")
+    t.check(saw_bcc_rcpt, "Bcc delivered in RCPT TO envelope")
+    t.check(!sr.data.contains("bcc@example.com"), "Bcc absent from message headers")
+    t.check(sr.data.contains("=2Edot line"), "leading dot encoded as =2E in DATA")
+    t.check(sr.data.contains("multipart/alternative"), "multipart/alternative sent")
+    nil
+  })
+
+  t.test("top-down: implicit TLS + mTLS client cert + AUTH LOGIN", () {
+    ch = sync.Channel(Int).new(1)
+    srv = spawn {
+      serve_smtp_once(srv_pem, srv_key, ca_pem, true, false, "AUTH LOGIN", "250 2.1.0 ok", false, ch)
+    }
+    port = ch.recv(5000) ?? 0
+    cfg = Config.build(
+      "127.0.0.1",
+      port: port,
+      tls: TlsMode.implicit,
+      username: "login-user",
+      password: "login-pass",
+      helo_name: "mtls.local",
+      ca_file: ca_pem,
+      client_cert: cli_pem,
+      client_key: cli_key
+    ) else e { panic(e.message()) }
+    email = Email.build("a@example.com", "b@example.com", "mTLS", "Hello mTLS") else e { panic(e.message()) }
+    res = Client.new(cfg).send(email)
+    t.check(switch res { case SmtpError { false } else { true } }, "implicit TLS + mTLS + AUTH LOGIN succeeded")
+    _ = srv.join()
+    nil
+  })
+
+  t.test("top-down: STARTTLS downgrade refused and CVE-2011-0411 pipelined injection rejected", () {
+    ch1 = sync.Channel(Int).new(1)
+    srv1 = spawn {
+      serve_smtp_once(srv_pem, srv_key, "", false, false, "AUTH PLAIN", "250 2.1.0 ok", false, ch1)
+    }
+    p1 = ch1.recv(5000) ?? 0
+    cfg1 = Config.build("127.0.0.1", port: p1, tls: TlsMode.starttls, ca_file: ca_pem) else e { panic(e.message()) }
+    em = Email.build("a@example.com", "b@example.com", "s", "t") else e { panic(e.message()) }
+    r1 = Client.new(cfg1).send(em)
+    t.check(switch r1 { case e: SmtpError { e.message().contains("does not offer STARTTLS") } else { false } }, "downgrade refused over TCP")
+    _ = srv1.join()
+
+    ch2 = sync.Channel(Int).new(1)
+    srv2 = spawn {
+      serve_smtp_once(srv_pem, srv_key, "", false, true, "", "250 2.1.0 ok", true, ch2)
+    }
+    p2 = ch2.recv(5000) ?? 0
+    cfg2 = Config.build("127.0.0.1", port: p2, tls: TlsMode.starttls, ca_file: ca_pem) else e { panic(e.message()) }
+    r2 = Client.new(cfg2).send(em)
+    t.check(switch r2 { case SmtpError { true } else { false } }, "pipelined plaintext before STARTTLS rejected")
+    _ = srv2.join()
+    nil
+  })
+
+  t.test("top-down: TlsMode.none plaintext delivery and recipient 550 RSET", () {
+    ch = sync.Channel(Int).new(1)
+    srv = spawn {
+      serve_smtp_once(srv_pem, srv_key, "", false, false, "", "550 5.1.1 user unknown", false, ch)
+    }
+    port = ch.recv(5000) ?? 0
+    cfg = Config.build("127.0.0.1", port: port, tls: TlsMode.none) else e { panic(e.message()) }
+    em = Email.build("a@example.com", "missing@example.com", "s", "t") else e { panic(e.message()) }
+    r = Client.new(cfg).send(em)
+    t.check(switch r { case e: SmtpError { e.message().contains("550") && e.message().contains("missing@example.com") } else { false } }, "550 recipient refusal over TCP")
+    sr = switch srv.join() { case x: ScriptedResult { x } else { panic("join") } }
+    saw_rset = false
+    for c in sr.commands {
+      if c == "RSET" { saw_rset = true }
+    }
+    t.check(saw_rset, "server received RSET after 550")
+    nil
+  })
+
+  t.test("top-down: EOF mid-line after '220' without CRLF is rejected (H1)", () {
+    ch = sync.Channel(Int).new(1)
+    srv = spawn {
+      serve_eof_midline(srv_pem, srv_key, ch)
+    }
+    port = ch.recv(5000) ?? 0
+    cfg = Config.build("127.0.0.1", port: port, tls: TlsMode.none) else e { panic(e.message()) }
+    em = Email.build("a@example.com", "b@example.com", "s", "t") else e { panic(e.message()) }
+    r = Client.new(cfg).send(em)
+    t.check(switch r { case e: SmtpError { e.message() == "mail send failed" } else { false } }, "EOF mid-line rejected as mail send failed")
+    _ = srv.join()
+    nil
+  })
+
+  t.finish()
+}

@@ -1,0 +1,78 @@
+// RFC 2045 section 6.7 Quoted-Printable encoder writing directly into a Buf.
+//
+// Rules:
+// - CRLF, LF, and lone CR become one CRLF (hard line break).
+// - Printable ASCII (33..126 except '=') is literal.
+// - Space (32) and tab (9) are literal except before a line break or at EOF (=20 / =09).
+// - A '.' at column 0 is encoded as =2E so no output line starts with '.'
+//   (eliminating the need for SMTP DATA dot-stuffing).
+// - Lines never exceed 75 characters before a soft break ("=\r\n").
+// - Non-empty output always ends with CRLF.
+
+const qp_max_line = 75
+const qp_cr = 13
+const qp_lf = 10
+const qp_space = 32
+const qp_tab = 9
+const qp_dot = 46
+const qp_equal = 61
+
+fn qp_token_width(bytes: Bytes, index: Int, column: Int): Int {
+  b = bytes[index]
+  if b == qp_dot && column == 0 {
+    return 3
+  }
+  if b == qp_space || b == qp_tab {
+    nxt = index + 1
+    if nxt == bytes.size {
+      return 3
+    }
+    nb = bytes[nxt]
+    if nb == qp_cr || nb == qp_lf {
+      return 3
+    }
+    return 1
+  }
+  if b >= 33 && b <= 126 && b != qp_equal {
+    return 1
+  }
+  3
+}
+
+pub fn qp_write(out: Buf, text: String) {
+  hex = "0123456789ABCDEF".bytes
+  bytes = text.bytes
+  size = bytes.size
+  column = 0
+  index = 0
+  while index < size {
+    b = bytes[index]
+    if b == qp_cr || b == qp_lf {
+      out.push_str("\r\n")
+      column = 0
+      index += 1
+      if b == qp_cr && index < size && bytes[index] == qp_lf {
+        index += 1
+      }
+      continue
+    }
+    width = qp_token_width(bytes, index, column)
+    if column + width > qp_max_line {
+      out.push_str("=\r\n")
+      column = 0
+      width = qp_token_width(bytes, index, column)
+    }
+    if width == 1 {
+      out.push_byte(b)
+    } else {
+      out.push_byte(qp_equal)
+      out.push_byte(hex[(b >> 4) & 15])
+      out.push_byte(hex[b & 15])
+    }
+    column += width
+    index += 1
+  }
+  if column > 0 {
+    out.push_str("\r\n")
+  }
+}

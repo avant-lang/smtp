@@ -1,0 +1,176 @@
+// RFC 5322 / MIME message builder for SMTP DATA.
+// Produces text/plain (when html is nil or empty) or multipart/alternative
+// (text/plain first, text/html second) with UTF-8 quoted-printable encoding.
+// No output line ever starts with '.', so no SMTP dot-stuffing is required.
+
+import smtp.header { header_domain, header_write_address, header_write_addresses, header_write_text, rfc5322_date }
+import smtp.quoted_printable { qp_write }
+import std.hex
+import std.random
+import std.time
+
+const fallback_domain = "localhost"
+const text_headers = "Content-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: quoted-printable\r\n"
+const html_headers = "Content-Type: text/html; charset=UTF-8\r\nContent-Transfer-Encoding: quoted-printable\r\n"
+
+fn has_crlf_or_nul(s: String): Bool {
+  bytes = s.bytes
+  for i in 0..bytes.size {
+    b = bytes[i]
+    if b == 0 || b == 10 || b == 13 {
+      return true
+    }
+  }
+  false
+}
+
+pub struct SmtpError: Error {
+  pub msg: String
+
+  pub fn message: String {
+    self.msg
+  }
+}
+
+pub const class Email {
+  pub get from: String
+  pub get to: Array(String)
+  pub get cc: Array(String)
+  pub get bcc: Array(String)
+  pub get subject: String
+  pub get text: String
+  pub get html: String?
+  pub get reply_to: String?
+
+  fn initialize(self.from, self.to, self.cc, self.bcc, self.subject, self.text, self.html, self.reply_to) {
+  }
+
+  pub fn self.build(
+    from: String,
+    to: String | Array(String),
+    subject: String,
+    text: String,
+    html: String? = nil,
+    reply_to: String? = nil,
+    cc: Array(String) = [],
+    bcc: Array(String) = []
+  ): Email | SmtpError {
+    if from.strip().size == 0 || has_crlf_or_nul(from) {
+      return SmtpError { msg: "from must be non-empty and contain no CR, LF, or NUL" }
+    }
+    recips: Array(String) = []
+    switch to {
+      case single: String {
+        if single.strip().size == 0 || has_crlf_or_nul(single) {
+          return SmtpError { msg: "recipient must be non-empty and contain no CR, LF, or NUL" }
+        }
+        recips.push(single)
+      }
+      case list: Array(String) {
+        if list.size == 0 {
+          return SmtpError { msg: "to must have at least one recipient" }
+        }
+        for r in list {
+          if r.strip().size == 0 || has_crlf_or_nul(r) {
+            return SmtpError { msg: "recipient must be non-empty and contain no CR, LF, or NUL" }
+          }
+          recips.push(r)
+        }
+      }
+    }
+    cc_list: Array(String) = []
+    for r in cc {
+      if r.strip().size == 0 || has_crlf_or_nul(r) {
+        return SmtpError { msg: "cc recipient must be non-empty and contain no CR, LF, or NUL" }
+      }
+      cc_list.push(r)
+    }
+    bcc_list: Array(String) = []
+    for r in bcc {
+      if r.strip().size == 0 || has_crlf_or_nul(r) {
+        return SmtpError { msg: "bcc recipient must be non-empty and contain no CR, LF, or NUL" }
+      }
+      bcc_list.push(r)
+    }
+    if subject.strip().size == 0 || has_crlf_or_nul(subject) {
+      return SmtpError { msg: "subject must be non-empty and contain no CR, LF, or NUL" }
+    }
+    if text.size == 0 {
+      return SmtpError { msg: "text must not be empty" }
+    }
+    if rt = reply_to {
+      if rt.strip().size == 0 || has_crlf_or_nul(rt) {
+        return SmtpError { msg: "reply_to must be non-empty and contain no CR, LF, or NUL" }
+      }
+    }
+    Email.new(from, recips, cc_list, bcc_list, subject, text, html, reply_to)
+  }
+
+  // All envelope recipients: to + cc + bcc.
+  pub fn all_recipients: Array(String) {
+    out: Array(String) = []
+    for r in self.to {
+      out.push(r)
+    }
+    for r in self.cc {
+      out.push(r)
+    }
+    for r in self.bcc {
+      out.push(r)
+    }
+    out
+  }
+}
+
+pub fn message_write(out: Buf, email: Email, unix_sec: Int = -1, token: String = "") {
+  ts = if unix_sec >= 0 { unix_sec } else { time.now().unix_ms() / 1000 }
+  tok = if token.size > 0 { token } else { hex.encode(random.bytes(16)) }
+
+  out.push_str("Date: ")
+  out.push_str(rfc5322_date(ts))
+  out.push_str("\r\n")
+  header_write_address(out, "From", email.from)
+  header_write_addresses(out, "To", email.to)
+  if email.cc.size > 0 {
+    header_write_addresses(out, "Cc", email.cc)
+  }
+  if rt = email.reply_to {
+    header_write_address(out, "Reply-To", rt)
+  }
+  header_write_text(out, "Subject", email.subject)
+
+  dom = header_domain(email.from)
+  out.push_str("Message-ID: <")
+  out.push_str(tok)
+  out.push_byte(64)
+  out.push_str(if dom.size > 0 { dom } else { fallback_domain })
+  out.push_str(">\r\n")
+  out.push_str("MIME-Version: 1.0\r\n")
+
+  html_body = email.html ?? ""
+  if html_body.size == 0 {
+    out.push_str(text_headers)
+    out.push_str("\r\n")
+    qp_write(out, email.text)
+    return
+  }
+
+  out.push_str("Content-Type: multipart/alternative;\r\n boundary=\"=_")
+  out.push_str(tok)
+  out.push_str("\"\r\n\r\n")
+  out.push_str("--=_")
+  out.push_str(tok)
+  out.push_str("\r\n")
+  out.push_str(text_headers)
+  out.push_str("\r\n")
+  qp_write(out, email.text)
+  out.push_str("--=_")
+  out.push_str(tok)
+  out.push_str("\r\n")
+  out.push_str(html_headers)
+  out.push_str("\r\n")
+  qp_write(out, html_body)
+  out.push_str("--=_")
+  out.push_str(tok)
+  out.push_str("--\r\n")
+}
