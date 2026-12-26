@@ -194,6 +194,25 @@ fn serve_stall(srv_pem: String, srv_key: String, ch: sync.Channel(Int), done: sy
   true
 }
 
+fn serve_trickle(srv_pem: String, srv_key: String, ch: sync.Channel(Int), done: sync.Channel(Int)): Bool {
+  listener = tls.listen(0, srv_pem, srv_key, host: "127.0.0.1") else _ {
+    _ = ch.send(0)
+    return false
+  }
+  defer { listener.close() }
+  _ = ch.send(listener.port())
+  c = listener.accept_plain() else _ { return false }
+  for i in 0..200 {
+    _ = i
+    _ = c.write("2".bytes) else _ { break }
+    if _ = done.recv(1) {
+      break
+    }
+  }
+  c.close()
+  true
+}
+
 fn main: Int {
   t = testing.Test.new()
   dir = "/tmp/avant-smtp-int-${process.pid()}"
@@ -375,6 +394,15 @@ fn main: Int {
     t.check(switch Client.new(c3).send(em) { case SmtpError { true } else { false } }, "stalled server times out")
     _ = done3.send(1)
     _ = s3.join()
+
+    ch3b = sync.Channel(Int).new(1)
+    done3b = sync.Channel(Int).new(1)
+    s3b = spawn { serve_trickle(srv_pem, srv_key, ch3b, done3b) }
+    p3b = ch3b.recv(5000) ?? 0
+    c3b = Config.build("127.0.0.1", port: p3b, tls: TlsMode.none, read_timeout_ms: 15) else e { panic(e.message()) }
+    t.check(switch Client.new(c3b).send(em) { case SmtpError { true } else { false } }, "trickling server hits per-line deadline")
+    _ = done3b.send(1)
+    _ = s3b.join()
 
     // Wrong CA file (use client cert as CA -> server cert verification fails)
     ch4 = sync.Channel(Int).new(1)

@@ -232,15 +232,26 @@ fn main: Int {
   t.test("Email.build and message_write: text-only, multipart, cc/bcc, reply_to, validation", () {
     t.check(switch Email.build("", "a@b", "s", "t") { case SmtpError { true } else { false } }, "empty from rejected")
     t.check(switch Email.build("a@b\r\nX: 1", "a@b", "s", "t") { case SmtpError { true } else { false } }, "CRLF in from rejected")
+    nb_from = Buf.new(4)
+    nb_from.push_str("a")
+    nb_from.push_byte(0)
+    nb_from.push_str("@b")
+    t.check(switch Email.build(nb_from.to_s(), "a@b", "s", "t") { case SmtpError { true } else { false } }, "NUL in from rejected")
     t.check(switch Email.build("a@b", "", "s", "t") { case SmtpError { true } else { false } }, "empty single to rejected")
+    t.check(switch Email.build("a@b", "a@b\r\n", "s", "t") { case SmtpError { true } else { false } }, "CRLF in single to rejected")
     empty_to: Array(String) = []
     t.check(switch Email.build("a@b", empty_to, "s", "t") { case SmtpError { true } else { false } }, "empty to array rejected")
+    t.check(switch Email.build("a@b", [" "], "s", "t") { case SmtpError { true } else { false } }, "blank entry in to array rejected")
     t.check(switch Email.build("a@b", ["a@b", "bad\n@b"], "s", "t") { case SmtpError { true } else { false } }, "LF in to array rejected")
+    t.check(switch Email.build("a@b", "a@b", "s", "t", cc: [""]) { case SmtpError { true } else { false } }, "empty cc rejected")
     t.check(switch Email.build("a@b", "a@b", "s", "t", cc: ["bad\r"]) { case SmtpError { true } else { false } }, "CR in cc rejected")
     t.check(switch Email.build("a@b", "a@b", "s", "t", bcc: [""]) { case SmtpError { true } else { false } }, "empty bcc rejected")
+    t.check(switch Email.build("a@b", "a@b", "s", "t", bcc: ["bad\n@b"]) { case SmtpError { true } else { false } }, "LF in bcc rejected")
     t.check(switch Email.build("a@b", "a@b", "", "t") { case SmtpError { true } else { false } }, "empty subject rejected")
+    t.check(switch Email.build("a@b", "a@b", "hi\nthere", "t") { case SmtpError { true } else { false } }, "LF in subject rejected")
     t.check(switch Email.build("a@b", "a@b", "s", "") { case SmtpError { true } else { false } }, "empty text rejected")
     t.check(switch Email.build("a@b", "a@b", "s", "t", reply_to: " ") { case SmtpError { true } else { false } }, "blank reply_to rejected")
+    t.check(switch Email.build("a@b", "a@b", "s", "t", reply_to: "r@b\r") { case SmtpError { true } else { false } }, "CR in reply_to rejected")
 
     // Text-only email with fallback domain
     e1 = Email.build("local", "u@ex.com", "Hi", "Hello") else _ { panic("e1") }
@@ -273,6 +284,13 @@ fn main: Int {
     t.check(s2.contains("Message-ID: <cafe1234@example.com>\r\n"), "Message-ID domain")
     t.check(s2.contains("boundary=\"=_cafe1234\""), "multipart boundary")
     t.check(s2.contains("Content-Type: text/html; charset=UTF-8\r\n"), "HTML part present")
+
+    // Default timestamp and random token branches
+    b3 = Buf.new(256)
+    message_write(b3, e1)
+    s3 = b3.to_s()
+    t.check(s3.contains("Date: "), "default Date generated")
+    t.check(s3.contains("@localhost>\r\n"), "default Message-ID token generated")
     nil
   })
 
