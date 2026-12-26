@@ -42,20 +42,28 @@ fn has_rfc5322_special(bytes: Bytes, start: Int, stop: Int): Bool {
   false
 }
 
-fn longest_space_run(bytes: Bytes): Int {
-  longest = 0
-  run = 0
-  for i in 0..bytes.size {
-    if bytes[i] == hdr_space {
-      run += 1
-      if run > longest {
-        longest = run
+// Computes the exact maximum line length write_folded would emit.
+fn max_folded_line_len(bytes: Bytes, start_col: Int): Int {
+  size = bytes.size
+  col = start_col
+  max_col = start_col
+  for i in 0..size {
+    b = bytes[i]
+    if b == hdr_space && i > 0 && i + 1 < size && bytes[i + 1] != hdr_space {
+      stop = i + 1
+      while stop < size && bytes[stop] != hdr_space {
+        stop += 1
       }
-    } else {
-      run = 0
+      if col + (stop - i) > hdr_fold_at {
+        col = 0
+      }
+    }
+    col += 1
+    if col > max_col {
+      max_col = col
     }
   }
-  longest
+  max_col
 }
 fn is_plain_ascii(bytes: Bytes, start: Int, stop: Int): Bool {
   i = start
@@ -67,22 +75,6 @@ fn is_plain_ascii(bytes: Bytes, start: Int, stop: Int): Bool {
     i += 1
   }
   true
-}
-
-fn longest_word(bytes: Bytes): Int {
-  longest = 0
-  run = 0
-  for i in 0..bytes.size {
-    if bytes[i] == hdr_space {
-      run = 0
-    } else {
-      run += 1
-      if run > longest {
-        longest = run
-      }
-    }
-  }
-  longest
 }
 
 fn write_folded(out: Buf, bytes: Bytes, start_col: Int) {
@@ -134,9 +126,7 @@ pub fn header_write_text(out: Buf, name: String, value: String) {
   out.push_str(": ")
   bytes = value.bytes
   col = name.size + 2
-  if is_plain_ascii(bytes, 0, bytes.size) &&
-  longest_word(bytes) + col <= hdr_line_limit &&
-  longest_space_run(bytes) + col <= hdr_line_limit {
+  if is_plain_ascii(bytes, 0, bytes.size) && max_folded_line_len(bytes, col) <= hdr_line_limit {
     write_folded(out, bytes, col)
   } else {
     write_encoded_range(out, bytes, 0, bytes.size)
@@ -144,7 +134,7 @@ pub fn header_write_text(out: Buf, name: String, value: String) {
   out.push_str("\r\n")
 }
 
-fn write_one_address(out: Buf, value: String) {
+fn write_one_address(out: Buf, value: String, prefix_col: Int, trailing: Int) {
   bytes = value.bytes
   start = angle_start(bytes) ?? -1
   if start < 0 {
@@ -162,7 +152,7 @@ fn write_one_address(out: Buf, value: String) {
   }
   if is_plain_ascii(bytes, first, last) &&
   !has_rfc5322_special(bytes, first, last) &&
-  bytes.size <= hdr_line_limit {
+  prefix_col + bytes.size + trailing <= hdr_line_limit {
     out.push_bytes(bytes)
     return
   }
@@ -180,7 +170,7 @@ fn write_one_address(out: Buf, value: String) {
 pub fn header_write_address(out: Buf, name: String, value: String) {
   out.push_str(name)
   out.push_str(": ")
-  write_one_address(out, value)
+  write_one_address(out, value, name.size + 2, 0)
   out.push_str("\r\n")
 }
 
@@ -191,7 +181,9 @@ pub fn header_write_addresses(out: Buf, name: String, values: Array(String)) {
     if i > 0 {
       out.push_str(",\r\n ")
     }
-    write_one_address(out, values[i])
+    prefix = if i == 0 { name.size + 2 } else { 1 }
+    trail = if i + 1 < values.size { 1 } else { 0 }
+    write_one_address(out, values[i], prefix, trail)
   }
   out.push_str("\r\n")
 }

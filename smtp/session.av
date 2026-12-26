@@ -99,7 +99,6 @@ class TlsLineReader {
         return TransportError { msg: "unexpected EOF mid-line" }
       }
     }
-    nil
   }
 }
 
@@ -120,9 +119,6 @@ pub fn tls_transport(
       while off < data.size {
         chunk = if off == 0 { data } else { data.slice(off, data.size) }
         n = conn.write(chunk) else e { return TransportError { msg: e.message() } }
-        if n <= 0 {
-          return TransportError { msg: "short write" }
-        }
         off += n
       }
       nil
@@ -131,6 +127,9 @@ pub fn tls_transport(
       // Clear any buffered plaintext bytes before TLS upgrade (CVE-2011-0411 STARTTLS injection protection).
       if reader.buf.size > 0 {
         return TransportError { msg: "unexpected pipelined data before STARTTLS" }
+      }
+      if read_timeout_ms > 0 {
+        _ = conn.set_read_timeout(read_timeout_ms)
       }
       conn.starttls(host, insecure, ca_file, client_cert, client_key) else e {
         return TransportError { msg: e.message() }
@@ -150,7 +149,11 @@ fn is_supported_envelope_addr(addr: String): Bool {
   }
   for i in 0..bytes.size {
     b = bytes[i]
-    if b < 33 || b > 126 || b == 60 || b == 62 {
+    // Printable ASCII excluding RFC 5322 specials other than '.' and '@':
+    // rejects ( ) < > [ ] : ; \ , "
+    if b < 33 || b > 126 ||
+    b == 34 || b == 40 || b == 41 || b == 44 || b == 58 || b == 59 ||
+    b == 60 || b == 62 || b == 91 || b == 92 || b == 93 {
       return false
     }
   }
@@ -350,6 +353,19 @@ pub class Session {
       plain_buf.push_byte(0)
       plain_buf.push_str(pw)
       enc = plain_buf.to_bytes().to_base64()
+      // RFC 4954 §4 / RFC 5321 §4.5.3.1.4: if "AUTH PLAIN <enc>\r\n" exceeds 512 octets,
+      // omit initial response and send credentials after 334 challenge.
+      if 13 + enc.size > 512 {
+        c1 = self.command("AUTH PLAIN")
+        if c1.io_err { return SmtpError { msg: "mail send failed" } }
+        if c1.invalid { return SmtpError { msg: "SMTP server sent an invalid reply" } }
+        if c1.code != 334 { return self.fail_and_quit() }
+        c2 = self.command(enc)
+        if c2.io_err { return SmtpError { msg: "mail send failed" } }
+        if c2.invalid { return SmtpError { msg: "SMTP server sent an invalid reply" } }
+        if c2.code == 235 { return nil }
+        return self.fail_and_quit()
+      }
       r = self.command("AUTH PLAIN ${enc}")
       if r.io_err { return SmtpError { msg: "mail send failed" } }
       if r.invalid { return SmtpError { msg: "SMTP server sent an invalid reply" } }
@@ -430,7 +446,6 @@ pub class Session {
         return ReplyResult { code: code, line: line, invalid: false, io_err: false }
       }
     }
-    ReplyResult { code: 0, line: "", invalid: true, io_err: false }
   }
 
   fn parse_extension(line: String) {

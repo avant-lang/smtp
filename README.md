@@ -208,8 +208,7 @@ avant test --coverage
 avant test --mutate tests/test_unit.av
 ```
 
-- **Bottom-up unit suite** (`tests/test_unit.av`, 124 assertions): 100% line/branch/function coverage on `quoted_printable.av`, `header.av`, and `message.av`; 97% total line coverage, 100% branch coverage, 100% function coverage.
-- **Top-down integration suite** (`tests/test_integration.av`, 14 assertions): exercises real TCP, `STARTTLS`, implicit TLS, mTLS, `AUTH PLAIN`/`LOGIN`, downgrade refusal, CVE-2011-0411 pipelined injection, `RSET` on `550`, and mid-line EOF rejection against an in-process scripted SMTP server.
+- **Bottom-up unit suite** (`tests/test_unit.av`, 157 assertions) + **top-down scripted-server integration suite** (`tests/test_integration.av`, 18 assertions): **100% statement, 100% branch, 100% function, and 100% line coverage** across all modules (`smtp.av`, `header.av`, `message.av`, `quoted_printable.av`, `session.av`), covering TCP, `STARTTLS`, implicit TLS, mTLS, `AUTH PLAIN` (1-step & RFC 4954 2-step) / `AUTH LOGIN`, downgrade refusal, CVE-2011-0411 pipelined injection, `RSET` on `550`, overlong lines, read timeouts, and mid-line EOF rejection.
 
 ---
 

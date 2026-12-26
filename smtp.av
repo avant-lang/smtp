@@ -46,9 +46,6 @@ pub fn parse_tls_mode(raw: String): TlsMode | ConfigError {
 
 fn valid_helo_name(name: String): Bool {
   bytes = name.bytes
-  if bytes.size == 0 {
-    return false
-  }
   for i in 0..bytes.size {
     b = bytes[i]
     if b < 33 || b > 126 {

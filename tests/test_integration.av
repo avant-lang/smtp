@@ -151,6 +151,49 @@ fn serve_eof_midline(srv_pem: String, srv_key: String, ch: sync.Channel(Int)): B
   true
 }
 
+fn serve_overlong_line(srv_pem: String, srv_key: String, ch: sync.Channel(Int)): Bool {
+  listener = tls.listen(0, srv_pem, srv_key, host: "127.0.0.1") else _ {
+    _ = ch.send(0)
+    return false
+  }
+  defer { listener.close() }
+  _ = ch.send(listener.port())
+  c = listener.accept_plain() else _ { return false }
+  big = Buf.new(1100)
+  for i in 0..1100 {
+    _ = i
+    big.push_byte(65)
+  }
+  _ = c.write(big.to_bytes())
+  c.close()
+  true
+}
+
+fn serve_clean_eof(srv_pem: String, srv_key: String, ch: sync.Channel(Int)): Bool {
+  listener = tls.listen(0, srv_pem, srv_key, host: "127.0.0.1") else _ {
+    _ = ch.send(0)
+    return false
+  }
+  defer { listener.close() }
+  _ = ch.send(listener.port())
+  c = listener.accept_plain() else _ { return false }
+  c.close()
+  true
+}
+
+fn serve_stall(srv_pem: String, srv_key: String, ch: sync.Channel(Int), done: sync.Channel(Int)): Bool {
+  listener = tls.listen(0, srv_pem, srv_key, host: "127.0.0.1") else _ {
+    _ = ch.send(0)
+    return false
+  }
+  defer { listener.close() }
+  _ = ch.send(listener.port())
+  c = listener.accept_plain() else _ { return false }
+  _ = done.recv(2000)
+  c.close()
+  true
+}
+
 fn main: Int {
   t = testing.Test.new()
   dir = "/tmp/avant-smtp-int-${process.pid()}"
@@ -304,6 +347,42 @@ fn main: Int {
     r = Client.new(cfg).send(em)
     t.check(switch r { case e: SmtpError { e.message() == "mail send failed" } else { false } }, "EOF mid-line rejected as mail send failed")
     _ = srv.join()
+    nil
+  })
+
+  t.test("top-down: overlong reply (>1024), clean EOF, read timeout, and wrong CA rejected", () {
+    em = Email.build("a@example.com", "b@example.com", "s", "t") else e { panic(e.message()) }
+
+    ch1 = sync.Channel(Int).new(1)
+    s1 = spawn { serve_overlong_line(srv_pem, srv_key, ch1) }
+    p1 = ch1.recv(5000) ?? 0
+    c1 = Config.build("127.0.0.1", port: p1, tls: TlsMode.none) else e { panic(e.message()) }
+    t.check(switch Client.new(c1).send(em) { case SmtpError { true } else { false } }, "overlong reply line rejected")
+    _ = s1.join()
+
+    ch2 = sync.Channel(Int).new(1)
+    s2 = spawn { serve_clean_eof(srv_pem, srv_key, ch2) }
+    p2 = ch2.recv(5000) ?? 0
+    c2 = Config.build("127.0.0.1", port: p2, tls: TlsMode.none) else e { panic(e.message()) }
+    t.check(switch Client.new(c2).send(em) { case SmtpError { true } else { false } }, "clean EOF before greeting rejected")
+    _ = s2.join()
+
+    ch3 = sync.Channel(Int).new(1)
+    done3 = sync.Channel(Int).new(1)
+    s3 = spawn { serve_stall(srv_pem, srv_key, ch3, done3) }
+    p3 = ch3.recv(5000) ?? 0
+    c3 = Config.build("127.0.0.1", port: p3, tls: TlsMode.none, read_timeout_ms: 50) else e { panic(e.message()) }
+    t.check(switch Client.new(c3).send(em) { case SmtpError { true } else { false } }, "stalled server times out")
+    _ = done3.send(1)
+    _ = s3.join()
+
+    // Wrong CA file (use client cert as CA -> server cert verification fails)
+    ch4 = sync.Channel(Int).new(1)
+    s4 = spawn { serve_smtp_once(srv_pem, srv_key, "", true, false, "", "250 ok", false, ch4) }
+    p4 = ch4.recv(5000) ?? 0
+    c4 = Config.build("127.0.0.1", port: p4, tls: TlsMode.implicit, ca_file: cli_pem) else e { panic(e.message()) }
+    t.check(switch Client.new(c4).send(em) { case SmtpError { true } else { false } }, "untrusted server CA rejected")
+    _ = s4.join()
     nil
   })
 
