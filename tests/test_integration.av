@@ -543,7 +543,7 @@ fn main: Int {
     cfg = Config.build("127.0.0.1", port: port, tls: TlsMode.none) else e { panic(e.message()) }
     long_subj = "This is a long ASCII subject line that exceeds seventy-eight columns and must fold cleanly"
     qp_body = "Price=100\tOK \r\nTab end\t\rUTF-8 Olá!\n" +
-      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.dot\n"
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.dot\n"
     em = Email.build(
       "\"Alice, Jr.\" <alice@example.com>",
       ["a@example.com", "b@example.com"],
