@@ -28,7 +28,7 @@ pub class Transport {
   read_line_fn: fn(Int): String? | TransportError
   write_fn: fn(Bytes): Void | TransportError
   starttls_fn: fn(): Void | TransportError
-  close_fn: fn(): Void
+  close_fn: fn(): Void | TransportError
 
   pub fn initialize(self.read_line_fn, self.write_fn, self.starttls_fn, self.close_fn) {
   }
@@ -46,7 +46,7 @@ pub class Transport {
   }
 
   pub fn close {
-    (self.close_fn)()
+    _ = (self.close_fn)()
   }
 }
 
@@ -138,6 +138,7 @@ pub fn tls_transport(
     },
     () {
       conn.close()
+      nil
     }
   )
 }

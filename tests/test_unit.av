@@ -98,6 +98,7 @@ class MockWire {
       },
       () {
         self.closed = true
+        nil
       }
     )
   }
@@ -606,6 +607,14 @@ fn main: Int {
 
     te = TransportError { msg: "boom" }
     t.check_eq(te.message(), "boom", "TransportError.message()")
+    // Regression: Transport.close_fn must not collide with fn(): Void across spawn boundaries
+    fn_box: fn(): Void = () {
+    }
+    h = spawn {
+      (fn_box)()
+      1
+    }
+    t.check_eq(h.join() ?? 0, 1, "spawn with fn(): Void compiles alongside tls_transport")
     nil
   })
 
