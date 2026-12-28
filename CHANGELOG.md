@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.1 - 2026-12-28
+
+### Fixed
+
+- Changed `Transport.close_fn` signature from `fn(): Void` to `fn(): Void | TransportError` so `tls_transport`'s `tls.Conn` capture does not collide with `fn(): Void` closures crossing `spawn` boundaries in downstream frameworks (such as Alumna Backend).
+
 ## 0.1.0 - 2026-12-26
 
 ### Added
